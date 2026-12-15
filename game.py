@@ -1,7 +1,10 @@
-
+﻿
 import pygame
 import sys
 import random
+import cv2
+import mediapipe as mp
+import math
 
 pygame.init()
 
@@ -17,6 +20,25 @@ pygame.display.set_caption("GestureDrive AI - Driving Simulator")
 
 clock = pygame.time.Clock()
 
+# ==========================================
+# WEBCAM AND MEDIAPIPE INITIALIZATION
+# ==========================================
+
+camera = cv2.VideoCapture(0)
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+mp_hands = mp.solutions.hands
+mp_draw = mp.solutions.drawing_utils
+
+hands = mp_hands.Hands(
+    max_num_hands=1,
+    min_detection_confidence=0.7,
+    min_tracking_confidence=0.6
+)
+
+camera_available = camera.isOpened()
+
 # Colors
 SKY = (105, 185, 235)
 GRASS = (45, 135, 55)
@@ -30,6 +52,7 @@ RED = (230, 40, 40)
 
 font = pygame.font.Font(None, 34)
 large_font = pygame.font.Font(None, 65)
+small_font = pygame.font.Font(None, 22)
 
 # ==========================================
 # 2. PLAYER SETTINGS
@@ -38,6 +61,12 @@ large_font = pygame.font.Font(None, 65)
 car_x = WIDTH // 2
 car_y = 525
 car_speed = 6
+
+# Gesture steering settings
+steering_enabled = True
+steering_sensitivity = 500
+steering_smoothing = 0.15
+steering_dead_zone = 0.08
 
 # ==========================================
 # 3. GAME SETTINGS
@@ -77,6 +106,144 @@ scenery_objects = []
 def draw_text(text, x, y, color=WHITE):
     image = font.render(text, True, color)
     screen.blit(image, (x, y))
+
+
+# ==========================================
+# WEBCAM HAND DETECTION
+# ==========================================
+
+def point_distance(point1, point2):
+    return math.sqrt(
+        (point1.x - point2.x) ** 2 +
+        (point1.y - point2.y) ** 2
+    )
+
+
+def recognize_gesture(hand):
+    landmarks = hand.landmark
+
+    # Check whether the four fingers are extended.
+    fingers = [(8, 6), (12, 10), (16, 14), (20, 18)]
+    extended = []
+
+    for tip, pip in fingers:
+        extended.append(landmarks[tip].y < landmarks[pip].y)
+
+    index, middle, ring, little = extended
+
+    thumb_extended = (
+        point_distance(landmarks[4], landmarks[2]) >
+        point_distance(landmarks[3], landmarks[2]) * 1.2
+    )
+
+    if thumb_extended and not any(extended):
+        return "THUMBS UP"
+
+    if all(extended) and thumb_extended:
+        return "OPEN PALM"
+
+    if not any(extended) and not thumb_extended:
+        return "FIST"
+
+    if index and middle and not ring and not little:
+        return "PEACE"
+
+    return "UNKNOWN"
+
+
+def read_webcam():
+    """Capture webcam frame, detect gesture and track palm position."""
+
+    if not camera_available:
+        return None, "CAMERA OFF", None
+
+    success, frame = camera.read()
+
+    if not success:
+        return None, "CAMERA ERROR", None
+
+    frame = cv2.flip(frame, 1)
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    result = hands.process(rgb_frame)
+
+    gesture_label = "NO HAND"
+    palm_x = None
+
+    if result.multi_hand_landmarks:
+        for hand_landmarks in result.multi_hand_landmarks:
+            mp_draw.draw_landmarks(
+                frame,
+                hand_landmarks,
+                mp_hands.HAND_CONNECTIONS
+            )
+
+            gesture_label = recognize_gesture(hand_landmarks)
+            palm_x = hand_landmarks.landmark[9].x
+
+    rgb_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    frame_surface = pygame.image.fromstring(
+        rgb_display.tobytes(),
+        (rgb_display.shape[1], rgb_display.shape[0]),
+        "RGB"
+    )
+
+    return frame_surface, gesture_label, palm_x
+
+def draw_camera_panel(camera_surface, gesture_label):
+    """Show the live webcam preview inside the driving game window."""
+
+    panel_x = WIDTH - 175
+    panel_y = 88
+    panel_width = 160
+    panel_height = 120
+
+    pygame.draw.rect(
+        screen,
+        (15, 20, 28),
+        (panel_x - 4, panel_y - 4, panel_width + 8, panel_height + 8),
+        border_radius=6
+    )
+
+    if camera_surface is not None:
+        preview = pygame.transform.smoothscale(
+            camera_surface,
+            (panel_width, panel_height)
+        )
+        screen.blit(preview, (panel_x, panel_y))
+    else:
+        pygame.draw.rect(
+            screen,
+            (45, 45, 55),
+            (panel_x, panel_y, panel_width, panel_height)
+        )
+        message = small_font.render(
+            "CAMERA OFF",
+            True,
+            RED
+        )
+        screen.blit(
+            message,
+            (
+                panel_x + 25,
+                panel_y + panel_height // 2 - 8
+            )
+        )
+
+    pygame.draw.rect(
+        screen,
+        WHITE,
+        (panel_x, panel_y, panel_width, panel_height),
+        2,
+        border_radius=4
+    )
+
+    label = small_font.render(
+        f"HAND: {gesture_label}",
+        True,
+        GREEN if gesture_label not in ("NO HAND", "UNKNOWN", "CAMERA OFF", "CAMERA ERROR") else WHITE
+    )
+    screen.blit(label, (panel_x - 2, panel_y + panel_height + 8))
 
 
 # ==========================================
@@ -583,6 +750,9 @@ running = True
 
 while running:
 
+    # Read webcam and detect the current hand gesture.
+    camera_surface, current_gesture, palm_x = read_webcam()
+
     # Handle events
     for event in pygame.event.get():
 
@@ -604,14 +774,22 @@ while running:
 
         keys = pygame.key.get_pressed()
 
-        # Player steering
-        if keys[pygame.K_LEFT]:
+        # GESTURE-BASED STEERING
+        if steering_enabled and palm_x is not None:
+            offset = palm_x - 0.5
 
-            car_x -= car_speed
+            if abs(offset) < steering_dead_zone:
+                offset = 0
 
-        if keys[pygame.K_RIGHT]:
+            target_movement = offset * steering_sensitivity
+            car_x += target_movement * steering_smoothing
 
-            car_x += car_speed
+        else:
+            if keys[pygame.K_LEFT]:
+                car_x -= car_speed
+
+            if keys[pygame.K_RIGHT]:
+                car_x += car_speed
 
         car_x = max(
             140,
@@ -711,8 +889,9 @@ while running:
             car_y
         )
 
-        # HUD
+        # HUD and live webcam preview
         draw_hud()
+        draw_camera_panel(camera_surface, current_gesture)
 
         pygame.display.flip()
 
@@ -721,6 +900,7 @@ while running:
     else:
 
         show_game_over()
+        draw_camera_panel(camera_surface, current_gesture)
 
         pygame.display.flip()
 
@@ -731,5 +911,13 @@ while running:
 # 18. EXIT GAME
 # ==========================================
 
+camera.release()
+hands.close()
+cv2.destroyAllWindows()
+
 pygame.quit()
 sys.exit()
+
+
+
+
